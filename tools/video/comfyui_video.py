@@ -592,11 +592,16 @@ class ComfyUIVideo(BaseTool):
             # Report what the submitted workflow ran with, not the bundled defaults.
             actual = ComfyUIClient.workflow_settings(workflow)
             seed = actual.get("seed", inputs.get("seed"))
+            # Values the workflow doesn't set fall back to the request (WAN
+            # defaults when omitted); ffprobe below replaces them when it can.
+            num_frames = actual.get("length") or inputs.get("num_frames", 81)
             result_data.update(
                 {
-                    "width": actual.get("width"),
-                    "height": actual.get("height"),
-                    "num_frames": actual.get("length"),
+                    "width": actual.get("width") or inputs.get("width", 832),
+                    "height": actual.get("height") or inputs.get("height", 480),
+                    "num_frames": num_frames,
+                    "fps": 16,
+                    "duration_seconds": round(num_frames / 16, 2),
                 }
             )
         else:
