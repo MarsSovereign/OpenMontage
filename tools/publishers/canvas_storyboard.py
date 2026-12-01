@@ -1,16 +1,19 @@
 """Export an ai-short-film project as an Infinite Canvas storyboard.
 
-Builds an importable canvas archive (the canvas's own `projects.json` v3
-format plus media files) from a project's artifacts: character and location
+Builds an importable canvas archive (the canvas 1.0 work archive: `works.json`
+version 4 plus `files/<i>`) from a project's artifacts: character and location
 cards wired to their frozen reference images, one shot node per scene wired to
 its references in prompt order, each accepted clip as a video node behind its
 shot, and a timeline. The node types come from the canvas `film` plugin
 (`film:shot`, `film:card`, `film:timeline`); without the plugin the canvas
 keeps them as placeholders and the images and videos still show.
 
-The same layout is returned as Canvas Agent operations (`canvas_apply_ops`)
-for live sync. Those carry no file bytes, so live sync shows media only when
-`media_base_url` points at a server the browser can reach.
+For live sync the same storyboard is returned as `import_input`, the input of
+the film plugin's `film:import-storyboard` agent tool (MCP name
+`plugin_call_film_import-storyboard`). It carries URLs, not file bytes, so the
+reference images and takes come along only when `media_base_url` points at a
+server the browser can reach; the plugin then stores them on the canvas.
+`film:read-storyboard` reads the canvas edits back.
 """
 
 from __future__ import annotations
@@ -104,7 +107,7 @@ def fitted_height(info: dict[str, Any], width: int, fallback: int) -> int:
 
 class CanvasStoryboard(BaseTool):
     name = "canvas_storyboard"
-    version = "0.1.0"
+    version = "0.2.0"
     tier = ToolTier.PUBLISH
     capability = "storyboard_export"
     provider = "infinite_canvas"
@@ -115,11 +118,11 @@ class CanvasStoryboard(BaseTool):
 
     dependencies = []
     install_instructions = (
-        "No setup needed to export. To view it, open Infinite Canvas (github.com/MarsSovereign/infinite-canvas), "
-        "install the 'film' plugin, and import the archive from the canvas library."
+        "No setup needed to export. To view it, open Infinite Canvas 1.0 or later, enable the 'film' plugin "
+        "(plugins/film in the canvas repo), and import the archive from the works library."
     )
-    capabilities = ["export_canvas_archive", "canvas_agent_ops"]
-    supports = {"reference_images": True, "accepted_clips": True, "live_sync_ops": True}
+    capabilities = ["export_canvas_archive", "film_plugin_import"]
+    supports = {"reference_images": True, "accepted_clips": True, "film_plugin_import": True}
     best_for = [
         "reviewing an ai-short-film storyboard visually: cards, shots, references and takes on one canvas",
         "handing a storyboard to someone who will re-generate or swap shots by hand on the canvas",
@@ -136,12 +139,12 @@ class CanvasStoryboard(BaseTool):
             "output_path": {"type": "string", "description": "Archive path; defaults to <project_dir>/renders/<id>.canvas.zip."},
             "title": {"type": "string", "description": "Canvas title; defaults to the script title."},
             "include_videos": {"type": "boolean", "default": True, "description": "Embed accepted clips (larger archive)."},
-            "media_base_url": {"type": "string", "description": "Optional URL prefix that serves project files, used only in the live-sync ops."},
+            "media_base_url": {"type": "string", "description": "Optional URL prefix that serves project files, used only in import_input."},
         },
     }
     output_schema = {
         "type": "object",
-        "properties": {"output": {"type": "string"}, "nodes": {"type": "integer"}, "ops": {"type": "array"}, "warnings": {"type": "array"}},
+        "properties": {"output": {"type": "string"}, "nodes": {"type": "integer"}, "import_input": {"type": "object"}, "warnings": {"type": "array"}},
     }
 
     def estimate_cost(self, inputs: dict[str, Any]) -> float:
@@ -169,19 +172,21 @@ class CanvasStoryboard(BaseTool):
 
         nodes: list[dict] = []
         connections: list[dict] = []
-        files: list[tuple[str, Path, dict]] = []  # (storageKey, path, info)
+        files: list[tuple[str, str, Path, dict]] = []  # (collection, key, path, info)
+
+        def live_url(path: Path) -> str:
+            if not base_url or not path.resolve().is_relative_to(project_dir.resolve()):
+                return ""
+            return f"{base_url}/{path.resolve().relative_to(project_dir.resolve()).as_posix()}"
 
         def media_node(node_id: str, kind: str, path: Path, title: str, x: float, y: float, width: int) -> dict:
             info = media_info(path)
-            digest = hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:16]
-            key = f"{'image' if kind == 'image' else 'video'}:om-{digest}"
-            if not any(f[0] == key for f in files):
-                files.append((key, path, info))
+            key = "om-" + hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:16]
+            collection = "images" if kind == "image" else "media"
+            if not any(f[0] == collection and f[1] == key for f in files):
+                files.append((collection, key, path, info))
             height = fitted_height(info, width, 180 if kind == "video" else width)
-            # Image nodes are restored from storageKey only when content is non-empty; the key doubles as placeholder.
-            metadata = {"content": key, "storageKey": key, "status": "success", **{k: v for k, v in info.items() if v is not None}}
-            if base_url:
-                metadata["liveUrl"] = f"{base_url}/{path.relative_to(project_dir).as_posix()}" if path.is_relative_to(project_dir) else ""
+            metadata = {"content": "", "storageKey": key, "status": "success", **{k: v for k, v in info.items() if v is not None}}
             node = {"id": node_id, "type": kind, "title": title, "position": {"x": x, "y": y}, "width": width, "height": height, "metadata": metadata}
             nodes.append(node)
             return node
@@ -189,11 +194,16 @@ class CanvasStoryboard(BaseTool):
         def connect(src: str, dst: str):
             connections.append({"id": f"conn-{src}-{dst}", "fromNodeId": src, "toNodeId": dst})
 
+        # Live-sync input for the film plugin's `film:import-storyboard` agent tool.
+        live_cards: list[dict] = []
+        live_shots: list[dict] = []
+
         # Cards: characters then locations, each with its canonical reference image on the left.
         card_ids: dict[str, str] = {}
         entries = [("character", c) for c in bible.get("characters", [])] + [("location", l) for l in bible.get("locations", [])]
         for column, (kind, entry) in enumerate(entries):
             ident = entry.get("id") or f"{kind}{column + 1}"
+            name = entry.get("name") or ident
             x = column * (IMAGE_W + CARD_W + GAP * 2)
             y = 260
             ref = next(
@@ -207,18 +217,23 @@ class CanvasStoryboard(BaseTool):
             ref_path = resolve(project_dir, ref.get("path", "")) if ref else None
             card_id = f"card-{ident}"
             card_ids[f"{kind}:{ident}"] = card_id
+            card_meta = {
+                "cardKind": kind, "cardName": name, "speakerId": entry.get("speaker_id", ""),
+                "cardDescription": entry.get("card", ""), "voice": entry.get("voice", ""),
+            }
+            live_card = {"key": f"{kind}:{ident}", "kind": kind, "name": name, "speakerId": card_meta["speakerId"], "description": card_meta["cardDescription"], "voice": card_meta["voice"]}
             if ref_path:
-                image = media_node(f"ref-{ident}", "image", ref_path, f"{entry.get('name') or ident} 参考", x, y, IMAGE_W)
+                image = media_node(f"ref-{ident}", "image", ref_path, f"{name} 参考", x, y, IMAGE_W)
                 connect(image["id"], card_id)
+                if live_url(ref_path):
+                    live_card["imageUrl"] = live_url(ref_path)
             else:
                 warnings.append(f"no reference image for {kind}:{ident}")
+            live_cards.append(live_card)
             nodes.append({
-                "id": card_id, "type": "film:card", "title": entry.get("name") or ident,
+                "id": card_id, "type": "film:card", "title": name,
                 "position": {"x": x + IMAGE_W + GAP, "y": y}, "width": CARD_W, "height": CARD_H,
-                "metadata": {
-                    "cardKind": kind, "cardName": entry.get("name") or ident, "speakerId": entry.get("speaker_id", ""),
-                    "cardDescription": entry.get("card", ""), "voice": entry.get("voice", ""),
-                },
+                "metadata": card_meta,
             })
 
         # Shots in scene order, references wired in prompt order, accepted clip behind each shot.
@@ -232,29 +247,40 @@ class CanvasStoryboard(BaseTool):
             clip = next((a for a in reversed(assets) if a.get("type") == "video" and a.get("scene_id") == scene_id), None)
             clip_path = resolve(project_dir, clip.get("path", "")) if clip else None
             shot_id = f"shot-{scene_id}"
+            shot_meta = {
+                "shotId": scene_id, "order": order,
+                "duration": spec.get("duration") or round(scene["end_seconds"] - scene["start_seconds"], 3),
+                "dialogue": section.get("text", ""), "action": scene.get("description", ""),
+                "continuity": spec.get("continuity_to_next", ""), "prompt": spec.get("prompt", ""),
+                "shotStatus": "accepted" if clip_path else "planned", "takeCount": 1 if clip_path else 0,
+            }
             shot_node = {
                 "id": shot_id, "type": "film:shot", "title": scene_id,
                 "position": {"x": x, "y": shots_y}, "width": SHOT_W, "height": SHOT_H,
-                "metadata": {
-                    "shotId": scene_id, "order": order,
-                    "duration": spec.get("duration") or round(scene["end_seconds"] - scene["start_seconds"], 3),
-                    "dialogue": section.get("text", ""), "action": scene.get("description", ""),
-                    "continuity": spec.get("continuity_to_next", ""), "prompt": spec.get("prompt", ""),
-                    "shotStatus": "accepted" if clip_path else "planned", "takeCount": 1 if clip_path else 0,
-                },
+                "metadata": shot_meta,
             }
             nodes.append(shot_node)
+            refs = []
             for ref in spec.get("references", []):
                 if ref in card_ids:
                     connect(card_ids[ref], shot_id)
+                    refs.append(ref)
                 else:
                     warnings.append(f"{scene_id}: reference {ref} has no card in the story bible")
+            live_shot = {
+                "shotId": scene_id, "order": order, "duration": shot_meta["duration"], "dialogue": shot_meta["dialogue"],
+                "action": shot_meta["action"], "continuity": shot_meta["continuity"], "prompt": shot_meta["prompt"],
+                "refs": refs, "status": shot_meta["shotStatus"],
+            }
             if clip_path and include_videos:
                 take = media_node(f"take-{scene_id}", "video", clip_path, f"{scene_id} · 采用", x + (SHOT_W - TAKE_W) / 2, shots_y + SHOT_H + GAP, TAKE_W)
                 connect(shot_id, take["id"])
-                shot_node["metadata"]["acceptedVideoId"] = take["id"]
+                shot_meta["acceptedVideoId"] = take["id"]
+                if live_url(clip_path):
+                    live_shot["takes"] = [{"url": live_url(clip_path), "title": f"{scene_id} · 采用", "accepted": True}]
             if clip_path:
                 accepted += 1
+            live_shots.append(live_shot)
 
         width = max(720, len(plan.get("scenes", [])) * (SHOT_W + GAP) - GAP)
         nodes.insert(0, {"id": "timeline", "type": "film:timeline", "title": "时间线", "position": {"x": 0, "y": 0}, "width": width, "height": 180, "metadata": {}})
@@ -262,31 +288,27 @@ class CanvasStoryboard(BaseTool):
         title = inputs.get("title") or script.get("title") or project_dir.name
         now = datetime.now(timezone.utc).isoformat()
         canvas_id = f"om-{hashlib.sha1(str(project_dir.resolve()).encode()).hexdigest()[:12]}"
-        project = {
-            "id": canvas_id, "title": title, "createdAt": now, "updatedAt": now,
-            "nodes": nodes, "connections": connections, "chatSessions": [], "activeChatId": None,
-            "backgroundMode": "dots", "showImageInfo": False, "viewport": {"x": 80, "y": 80, "k": 0.6},
+        document = {"schemaVersion": 1, "id": canvas_id, "title": title, "createdAt": now, "updatedAt": now, "nodes": nodes, "connections": connections}
+        entry = {
+            "kind": "canvas", "document": document, "threads": [],
+            "preferences": {"viewport": {"x": 80, "y": 80, "k": 0.6}, "backgroundMode": "dots", "showImageInfo": False},
+            "activeThreadId": None,
         }
-        export_files = []
+        file_table = []
         output = Path(inputs.get("output_path") or project_dir / "renders" / f"{project_dir.name}.canvas.zip")
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as archive:
-            for key, path, info in files:
-                member = f"projects/{canvas_id}/files/{key.replace(':', '_')}{path.suffix.lower()}"
+            # The canvas checks that files/<i> holds exactly the i-th listed file and nothing else is in the zip.
+            for index, (collection, key, path, info) in enumerate(files):
+                member = f"files/{index}"
                 archive.write(path, member)
-                export_files.append({"storageKey": key, "path": member, "mimeType": info["mimeType"], "bytes": info["bytes"]})
-            data = {"app": "infinite-canvas", "version": 3, "exportedAt": now, "projects": [{"project": project, "files": export_files}]}
-            archive.writestr("projects.json", json.dumps(data, ensure_ascii=False, indent=2))
+                file_table.append({"resource": {"collection": collection, "key": key}, "path": member, "mime": info["mimeType"], "bytes": info["bytes"]})
+            data = {"app": "infinite-canvas", "version": 4, "entries": [entry], "files": file_table}
+            archive.writestr("works.json", json.dumps(data, ensure_ascii=False))
 
-        ops = []
-        for node in nodes:
-            meta = dict(node["metadata"])
-            if node["type"] in ("image", "video"):
-                live = meta.pop("liveUrl", "")
-                meta.pop("storageKey", None)
-                meta["content"] = live
-            ops.append({"type": "add_node", "id": node["id"], "nodeType": node["type"], "title": node["title"], "position": node["position"], "width": node["width"], "height": node["height"], "metadata": meta})
-        ops += [{"type": "connect_nodes", "id": c["id"], "fromNodeId": c["fromNodeId"], "toNodeId": c["toNodeId"]} for c in connections]
+        import_input = {"cards": live_cards, "shots": live_shots}
+        if not base_url:
+            warnings.append("no media_base_url: the live import carries no reference images or takes")
 
         return ToolResult(
             success=True,
@@ -298,9 +320,9 @@ class CanvasStoryboard(BaseTool):
                 "connections": len(connections),
                 "shots": len(plan.get("scenes", [])),
                 "accepted_shots": accepted,
-                "embedded_files": len(export_files),
+                "embedded_files": len(file_table),
                 "warnings": warnings,
-                "ops": ops,
+                "import_input": import_input,
             },
             artifacts=[str(output)],
             cost_usd=0.0,

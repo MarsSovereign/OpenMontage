@@ -70,20 +70,26 @@ def test_archive_matches_the_canvas_import_format(project):
     archive = Path(result.data["output"])
     assert archive == project / "renders" / "radio-signal.canvas.zip"
     with zipfile.ZipFile(archive) as zf:
-        data = json.loads(zf.read("projects.json"))
-        assert data["app"] == "infinite-canvas" and data["version"] == 3
-        item = data["projects"][0]
-        for entry in item["files"]:
-            assert entry["path"] in zf.namelist() and entry["bytes"] > 0
-            assert entry["storageKey"].split(":")[0] in ("image", "video")
-    project_data = item["project"]
-    nodes = {n["id"]: n for n in project_data["nodes"]}
-    assert project_data["title"] == "Signal"
+        data = json.loads(zf.read("works.json"))
+        assert data["app"] == "infinite-canvas" and data["version"] == 4
+        # The canvas rejects archives whose members are not exactly works.json plus files/0..n-1 in order.
+        assert sorted(zf.namelist()) == sorted(["works.json"] + [f"files/{i}" for i in range(len(data["files"]))])
+        for index, entry in enumerate(data["files"]):
+            assert entry["path"] == f"files/{index}" and zf.getinfo(entry["path"]).file_size == entry["bytes"] > 0
+            assert entry["resource"]["collection"] in ("images", "media")
+    entry = data["entries"][0]
+    assert entry["kind"] == "canvas" and entry["threads"] == [] and entry["activeThreadId"] is None
+    assert set(entry["preferences"]) == {"viewport", "backgroundMode", "showImageInfo"}
+    document = entry["document"]
+    nodes = {n["id"]: n for n in document["nodes"]}
+    assert document["schemaVersion"] == 1 and document["title"] == "Signal"
     assert {n["type"] for n in nodes.values()} == {"film:timeline", "film:card", "film:shot", "image", "video"}
 
-    # Image nodes keep a non-empty content so the canvas restores them from storageKey.
+    # Every media node's storageKey is listed once in the file table under its collection.
+    resources = {(f["resource"]["collection"], f["resource"]["key"]) for f in data["files"]}
     lin = nodes["ref-lin"]
-    assert lin["metadata"]["content"] == lin["metadata"]["storageKey"] and lin["metadata"]["naturalWidth"] == 768
+    assert ("images", lin["metadata"]["storageKey"]) in resources and lin["metadata"]["naturalWidth"] == 768
+    assert ("media", nodes["take-s01"]["metadata"]["storageKey"]) in resources
     assert lin["height"] == round(160 * 1024 / 768)
 
     shot = nodes["shot-s01"]["metadata"]
@@ -92,22 +98,28 @@ def test_archive_matches_the_canvas_import_format(project):
     assert nodes["shot-s02"]["metadata"]["shotStatus"] == "planned" and nodes["card-lin"]["metadata"]["speakerId"] == "S1"
 
     # References are wired card -> shot in prompt order; reference images -> cards; shot -> accepted take.
-    into = lambda target: [c["fromNodeId"] for c in project_data["connections"] if c["toNodeId"] == target]
+    into = lambda target: [c["fromNodeId"] for c in document["connections"] if c["toNodeId"] == target]
     assert into("shot-s01") == ["card-lin", "card-workshop"]
     assert into("card-lin") == ["ref-lin"] and into("take-s01") == ["shot-s01"]
     assert result.data["accepted_shots"] == 1 and result.data["embedded_files"] == 3
     assert any("prop:knife" in w for w in result.data["warnings"])
 
 
-def test_live_sync_ops_mirror_the_layout(project):
+def test_import_input_feeds_the_film_plugin_tool(project):
     result = CanvasStoryboard().execute({"project_dir": str(project), "include_videos": False, "media_base_url": "http://gpu-host:9000/radio-signal/"})
-    ops = result.data["ops"]
-    adds = {op["id"]: op for op in ops if op["type"] == "add_node"}
-    assert "take-s01" not in adds and result.data["embedded_files"] == 2
-    assert adds["ref-lin"]["metadata"]["content"] == "http://gpu-host:9000/radio-signal/assets/images/refs/characters/lin.png"
-    assert "storageKey" not in adds["ref-lin"]["metadata"]
-    assert adds["shot-s01"]["nodeType"] == "film:shot"
-    assert sum(op["type"] == "connect_nodes" for op in ops) == result.data["connections"]
+    live = result.data["import_input"]
+    assert result.data["embedded_files"] == 2
+    cards = {c["key"]: c for c in live["cards"]}
+    assert cards["character:lin"]["imageUrl"] == "http://gpu-host:9000/radio-signal/assets/images/refs/characters/lin.png"
+    assert cards["character:lin"]["speakerId"] == "S1" and cards["location:workshop"]["kind"] == "location"
+    s01, s02 = live["shots"]
+    assert s01["refs"] == ["character:lin", "location:workshop"] and s01["status"] == "accepted" and "takes" not in s01
+    assert s02["refs"] == ["location:workshop"] and s02["status"] == "planned"
+
+    with_takes = CanvasStoryboard().execute({"project_dir": str(project), "media_base_url": "http://gpu-host:9000/radio-signal"})
+    assert with_takes.data["import_input"]["shots"][0]["takes"] == [
+        {"url": "http://gpu-host:9000/radio-signal/assets/video/s01.take2.mp4", "title": "s01 · 采用", "accepted": True}
+    ]
 
 
 def test_needs_a_storyboard(tmp_path):

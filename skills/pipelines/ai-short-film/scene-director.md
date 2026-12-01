@@ -60,13 +60,15 @@ Never repeat the same action on both sides of a cut or teleport a prop between h
 ### 5. Show It on the Canvas (Optional)
 
 If the user works in Infinite Canvas, run `canvas_storyboard` with `project_dir` and give them the archive
-(`renders/<id>.canvas.zip`) to import from the canvas library, with the "film" plugin enabled. It lays out
-character and location cards with their reference images, one shot node per scene wired to its
-references in `<Picture N>` order, accepted clips behind their shots, and a timeline. When Canvas Agent is
-connected, send the returned `ops` through its `canvas_apply_ops` tool instead to update the open canvas
-(pass `media_base_url` if a server the browser can reach serves the project files; otherwise the live
-nodes have no media). Edits made on the canvas are not read back automatically: ask the user what they
-changed before relying on the artifacts.
+(`renders/<id>.canvas.zip`) to import with "导入画布" on the canvas page (Infinite Canvas 1.0+, with the
+"短片分镜" film plugin enabled). It lays out character and location cards with their reference images, one
+shot node per scene wired to its references in `<Picture N>` order, accepted clips behind their shots, and
+a timeline. When the canvas is connected over MCP, pass the returned `import_input` to its
+`plugin_call_film_import-storyboard` tool instead to build the storyboard on the open canvas (pass
+`media_base_url` if a server the browser can reach serves the project files; otherwise the cards and
+shots come without images or takes). Before relying on the artifacts after the user worked on the
+canvas, call `plugin_read_film_read-storyboard` and fold their edits (prompts, durations, status, accepted
+takes) back in.
 
 ## Quality Gate
 
