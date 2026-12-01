@@ -49,7 +49,6 @@ h3_studio_video.execute({
     "aspect_ratio": film["aspect_ratio"],
     "model": "fasth3-omniref",
     "output_path": f"projects/{pid}/assets/video/{scene_id}.take1.mp4",
-    "scene_id": scene_id,
 })
 ```
 
